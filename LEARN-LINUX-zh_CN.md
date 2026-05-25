@@ -700,6 +700,455 @@ git send-email --to=<maintainer> --cc=<list> 0001-xxx.patch
 
 ---
 
+## 附录 C：Linux 网络栈深入
+
+> 把"一个数据包从网线到 socket"这条路完整跟一遍，比读 10 本网络书都管用。
+
+### C.1 整体地图
+
+```
+                    用户态 (User space)
+       ┌──────────────────────────────────────────┐
+       │  应用     read/write/send/recv/sendmsg   │
+       │  ↑                                       │
+       │  socket fd ←─ getsockopt/setsockopt      │
+       └──────────────────┬───────────────────────┘
+                          │ system call (sys_recvmsg / sys_sendmsg)
+       ━━━━━━━━━━━━━━━━━━━┿━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+                          ▼                       内核态 (Kernel)
+       ┌──────────────────────────────────────────┐
+       │  BSD socket 层  (net/socket.c)           │
+       │      ↑↓                                   │
+       │  协议族 family  (AF_INET / AF_INET6 / AF_PACKET / AF_UNIX …)
+       │      ↑↓                                   │
+       │  传输层 TCP/UDP/SCTP  (net/ipv4, net/ipv6)
+       │      ↑↓                                   │
+       │  IP 层 + Netfilter / routing             │
+       │      ↑↓                                   │
+       │  邻居/ARP/NDISC                          │
+       │      ↑↓                                   │
+       │  qdisc (TX) / GRO+RPS+RFS (RX)           │
+       │      ↑↓                                   │
+       │  网卡驱动 (drivers/net/ethernet/...)     │
+       └──────────────────┬───────────────────────┘
+                          │ DMA / 中断 / Ring buffer
+       ━━━━━━━━━━━━━━━━━━━┿━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+                          ▼                       硬件
+                       NIC (网卡)
+                          │
+                        线缆 / 光纤 / Wi-Fi
+```
+
+源码位置一览：
+
+| 层 | 主要源码（本仓库） |
+|----|--------------------|
+| socket 系统调用 | `net/socket.c` |
+| 协议族注册 | `net/core/sock.c`、各 `net/<family>/af_<x>.c` |
+| sk_buff | `include/linux/skbuff.h`、`net/core/skbuff.c` |
+| 收包核心 | `net/core/dev.c`（`__netif_receive_skb_core` 等） |
+| TCP | `net/ipv4/tcp*.c`、`net/ipv4/tcp_input.c`、`tcp_output.c` |
+| UDP | `net/ipv4/udp.c` |
+| IP | `net/ipv4/ip_input.c`、`ip_output.c`、`route.c` |
+| netfilter | `net/netfilter/` |
+| qdisc / TC | `net/sched/` |
+| 邻居子系统 | `net/core/neighbour.c`、`net/ipv4/arp.c` |
+| eBPF/XDP | `net/core/filter.c`、`net/xdp/` |
+
+### C.2 关键数据结构
+
+#### `struct sk_buff`（**skb**，整个网络栈的"数据包对象"）
+- 数据包在内核里**几乎不复制**，靠 skb 头部的指针 `head/data/tail/end` 划分缓冲区域；
+- 协议栈每经过一层就 `skb_pull` / `skb_push` 移动 `data` 指针来"看到"对应层的头；
+- 重要字段：`dev`（哪块网卡）、`sk`（关联的 socket）、`protocol`、`cb[48]`（per-layer 私有数据）、`hash`、`mark`、`priority`。
+
+#### `struct sock` / `struct tcp_sock` / `struct udp_sock`
+- `sock` 是内核里的 socket 表示（用户态那个 fd 在内核对应一个 `struct socket`，里面 `sk` 指向 `struct sock`）；
+- TCP 把 `sock` 嵌进 `inet_connection_sock`、再嵌进 `tcp_sock`，体现"is-a"的层次。
+
+#### `struct net_device`
+- 一块网卡（含虚拟网卡，如 `lo`、`veth`、`tun/tap`、`bridge`、`vxlan`）；
+- 关键回调：`ndo_start_xmit`（发包入口）、`ndo_open / ndo_stop`。
+
+#### `struct net`
+- 一个**网络命名空间**（network namespace）。容器之所以能有独立的网络栈，就是因为大多数全局表（路由、netfilter 规则、socket 哈希、`/proc/net`）都按 `struct net` 切分。
+
+### C.3 收包路径（RX）—— 一步步追踪
+
+1. **网卡 DMA 写到 RX ring buffer**，触发硬中断；
+2. 驱动的硬中断 handler 关闭网卡中断，**调度 NAPI poll**（`napi_schedule`）；
+3. 软中断 `NET_RX_SOFTIRQ` 在 `ksoftirqd` 或当前 CPU 上跑 `net_rx_action`；
+4. 它调用驱动的 `poll`（如 `ixgbe_poll`），从 ring 里取出报文构造 skb，再调 `napi_gro_receive`；
+5. **GRO**（Generic Receive Offload）把多个相邻的 TCP 段合成一个大 skb，减少协议栈调用次数；
+6. **RPS/RFS** 把 skb hash 到合适的 CPU，跨核处理减小热点；
+7. `__netif_receive_skb_core` 派发到对应 `packet_type`（按 `skb->protocol`）；
+8. IPv4 包走 `ip_rcv → ip_rcv_finish → ip_local_deliver → ip_local_deliver_finish`，中间穿过 netfilter `PREROUTING / LOCAL_IN` 钩子；
+9. 传输层 `tcp_v4_rcv` / `udp_rcv`；
+10. TCP 通过 hash 表找到对应 `sock`，进入 `tcp_v4_do_rcv → tcp_rcv_established`，把数据塞进 `sk->sk_receive_queue`；
+11. 唤醒在 `recv` / `epoll` 上等待的进程。
+
+**练习**：用 `bpftrace -e 'kprobe:tcp_v4_rcv { @[comm] = count(); }'` 看看现在哪些进程在收 TCP 包。
+
+### C.4 发包路径（TX）
+
+1. 应用 `send/write` → `sys_sendmsg` → `inet_sendmsg` → `tcp_sendmsg`；
+2. TCP 把用户数据拷到 skb 的 `sk_write_queue`，按 MSS 切片，等待发送时机（Nagle、cwnd、发送窗口）；
+3. `tcp_write_xmit → tcp_transmit_skb` 构造 TCP 头，调 `ip_queue_xmit`；
+4. IP 层查路由（`ip_route_output_key`）、加 IP 头、过 netfilter `LOCAL_OUT / POSTROUTING`；
+5. 邻居子系统补 MAC 头（如需 ARP/NDISC，先广播解析）；
+6. 进 qdisc（`__dev_queue_xmit`），按 TC 规则可能排队、整形、丢弃；
+7. 调驱动 `ndo_start_xmit`，描述符放回 TX ring；
+8. 网卡 DMA 读走、上线。
+
+### C.5 必须理解的"全栈"概念
+
+| 概念 | 一句话 |
+|------|--------|
+| **NAPI** | 把"每包一中断"变成"一次中断 + 主动 poll"，高吞吐下降负载 |
+| **GRO / GSO / TSO** | 把多个小包在协议栈里当成一个大包处理（GRO 收 / GSO 发软件 / TSO 发硬件） |
+| **RSS** | 网卡硬件按 hash 把不同流分到不同 RX 队列 |
+| **RPS / RFS** | 软件版本的 RSS / 把流"亲和"到处理对应 socket 的 CPU |
+| **XPS** | 发送方向把不同 CPU 绑到不同 TX 队列 |
+| **Checksum offload** | 校验和算交给硬件 |
+| **SO_REUSEPORT** | 多个进程绑同一端口，内核按流 hash 分发，避免惊群 |
+| **TCP_CORK / TCP_NODELAY** | 是否聚合小包（关 Nagle 与否） |
+| **TFO（TCP Fast Open）** | 利用 cookie 在 SYN 里就带数据，省一个 RTT |
+| **MPTCP** | 多路径 TCP（内核已内置） |
+| **BBR / CUBIC** | 拥塞控制算法，`sysctl net.ipv4.tcp_congestion_control` |
+
+### C.6 Netfilter / nftables 钩子点
+
+收发包路径上有 5 个钩子（在 `include/uapi/linux/netfilter.h`）：
+
+```
+       PREROUTING   →   ROUTING   →   FORWARD   →   POSTROUTING
+                            ↓                            ↑
+                         LOCAL_IN                    LOCAL_OUT
+                            ↓                            ↑
+                          本机进程                    本机进程
+```
+
+- iptables / nftables 的规则就挂在这些钩子上；
+- conntrack（连接跟踪）也是 netfilter 模块，是 NAT、状态防火墙、容器网络的基础；
+- 现代发行版优先用 `nftables`（命令 `nft`），iptables 命令通常被翻译成 nft 规则。
+
+### C.7 流量控制（TC / qdisc）
+
+- qdisc 挂在 `net_device` 的发送方向（也有 ingress qdisc）；
+- 经典 qdisc：`pfifo_fast`、`tbf`、`htb`、`sfq`、`fq`、`fq_codel`、`cake`；
+- 用 `tc qdisc add dev eth0 root cake bandwidth 100mbit` 这种命令能直接限速/整形；
+- TC + eBPF（`tc-bpf`）能写自定义分类器/动作。
+
+### C.8 容器网络
+
+容器网络本质就是"用 namespace + veth + bridge/iptables/eBPF 拼出来的"：
+
+```
+ 容器 A netns        容器 B netns           host netns
+   eth0(veth)         eth0(veth)         veth-a   veth-b
+     │                  │                   │        │
+     └──── pair ────────┘   ←──── pair ─────┴────┐   │
+                                                  │   │
+                                              docker0 (bridge)
+                                                  │
+                                                eth0
+```
+
+- `veth` 是一对虚拟网卡，一端在容器 netns，一端在 host；
+- `docker0` / `cni0` 是 Linux bridge；
+- Pod 之间跨主机靠 overlay（VXLAN / Geneve / IPIP）或路由（calico BGP）；
+- Service 负载均衡过去是 iptables/IPVS，现在大量在转向 eBPF（Cilium）。
+
+### C.9 网络性能观测速查
+
+| 指标 | 工具 |
+|------|------|
+| 吞吐 / 带宽 | `iperf3`、`netperf` |
+| 重传 / 拥塞 | `ss -tin`（看 `cwnd / rtt / retrans`）、`tcpretrans` (bcc) |
+| 队列 | `tc -s qdisc`、`ethtool -S eth0` |
+| 软中断热点 | `mpstat -P ALL 1`、`/proc/softirqs` |
+| 协议栈延迟 | `tcpdump` + 时间戳、`bpftrace`、`tcplife` (bcc) |
+| 丢包 | `dropwatch`、`/proc/net/snmp`、`nstat`、`ethtool -S` |
+| 连接表 | `ss -s`、`conntrack -L` |
+| 系统级 | `bpftrace`、`perf top -e 'net:*'` |
+
+### C.10 网络方向的实操路线
+
+1. **抓一次完整 TCP 三次握手**：在两台机器之间 `tcpdump -i any -w handshake.pcap port 12345`，对照 wireshark 看 SYN/SYN-ACK/ACK 标志位、`seq/ack`、窗口缩放、SACK；
+2. **写一个最小 echo server**，分别用 `select / poll / epoll(LT) / epoll(ET) / io_uring` 实现一遍，`wrk` 压测对比；
+3. **手搓一个网桥环境**：
+   ```
+   ip netns add ns1 && ip netns add ns2
+   ip link add veth1 type veth peer name veth1b
+   ip link add veth2 type veth peer name veth2b
+   ip link set veth1 netns ns1
+   ip link set veth2 netns ns2
+   ip link add br0 type bridge
+   ip link set veth1b master br0 && ip link set veth2b master br0
+   ip link set br0 up && ip link set veth1b up && ip link set veth2b up
+   ip netns exec ns1 ip addr add 10.0.0.1/24 dev veth1 && ip netns exec ns1 ip link set veth1 up
+   ip netns exec ns2 ip addr add 10.0.0.2/24 dev veth2 && ip netns exec ns2 ip link set veth2 up
+   ip netns exec ns1 ping 10.0.0.2
+   ```
+4. **拥塞控制对比**：在两台机器中间用 `tc netem` 注入丢包/延迟，分别切 `cubic / bbr` 看 throughput 曲线；
+5. **trace 一个 SYN 包从网卡到 `accept` 返回**：用 `bpftrace` 在 `__netif_receive_skb_core`、`tcp_v4_rcv`、`tcp_v4_do_rcv`、`tcp_conn_request`、`inet_csk_accept` 各打一个 kprobe，打印时间戳。
+
+### C.11 推荐资料（网络方向）
+
+- 《Understanding Linux Network Internals》—— Christian Benvenuti（旧但仍是地图级好书）
+- 《深入理解 Linux 网络技术内幕》
+- 《TCP/IP 详解》卷一、卷二
+- 《Computer Networks: A Systems Approach》
+- LWN 网络归档：<https://lwn.net/Kernel/Index/#Networking>
+- Cloudflare / Cilium / Meta 的网络工程博客
+- 本仓库 `Documentation/networking/`
+
+---
+
+## 附录 D：eBPF 完整指南
+
+> eBPF 让你**在内核里安全地跑用户写的代码**，是过去十年 Linux 最重要的演进之一。
+> 从可观测性、网络、安全、调度（sched_ext）到 Android 性能分析，eBPF 无处不在。
+
+### D.1 eBPF 是什么 / 不是什么
+
+**是什么**：
+- 一个内核里的虚拟机（64-bit RISC 风格指令集 + 11 个寄存器）；
+- 一个**验证器**（verifier），加载前静态分析确保程序不会崩溃、不会死循环、不会越界访问；
+- 一个 JIT，把 eBPF 字节码编译成原生指令（x86/arm64/riscv 都支持）；
+- 一组**钩子点**：从 syscall、kprobe、tracepoint，到 XDP、TC、cgroup、socket、LSM、struct_ops（如 sched_ext）。
+
+**不是什么**：
+- 不是 Linux 内核模块的替代（不能任意改内核数据结构）；
+- 不是图灵完备的通用语言（有指令数上限、循环受限）；
+- 不是"魔法"——任何 eBPF 程序都要通过 verifier 才能加载。
+
+### D.2 主要程序类型（按用途分）
+
+| 类型 | 钩子点 | 典型场景 |
+|------|--------|----------|
+| `BPF_PROG_TYPE_KPROBE` | 任意内核函数入口/返回 | 函数追踪、性能分析 |
+| `BPF_PROG_TYPE_TRACEPOINT` | 静态 tracepoint | 比 kprobe 稳定的追踪 |
+| `BPF_PROG_TYPE_RAW_TRACEPOINT` | tracepoint 原始入口 | 性能更高的 trace |
+| `BPF_PROG_TYPE_PERF_EVENT` | perf 事件 | 采样型 profiling（火焰图） |
+| `BPF_PROG_TYPE_XDP` | 网卡驱动收包最早期 | DDoS 防御、load balancer（Cilium、Katran） |
+| `BPF_PROG_TYPE_SCHED_CLS` (tc-bpf) | TC ingress/egress | 容器网络、QoS |
+| `BPF_PROG_TYPE_SOCK_OPS` | TCP 状态机回调 | 调 TCP 参数、Sidecar 加速 |
+| `BPF_PROG_TYPE_CGROUP_*` | cgroup 边界 | 容器级的网络/系统调用过滤 |
+| `BPF_PROG_TYPE_LSM` | LSM 钩子 | 安全策略（KRSI） |
+| `BPF_PROG_TYPE_STRUCT_OPS` | 实现内核 vtable | sched_ext（用 eBPF 写调度器） |
+| `BPF_PROG_TYPE_LIRC_MODE2` | 红外遥控 | （奇怪但真的有） |
+
+### D.3 BPF maps —— 用户态 ↔ 内核态的桥
+
+| Map 类型 | 用途 |
+|----------|------|
+| `BPF_MAP_TYPE_HASH` / `LRU_HASH` | 通用哈希表 |
+| `BPF_MAP_TYPE_ARRAY` | 定长数组（常用作 per-CPU 计数器索引） |
+| `BPF_MAP_TYPE_PERCPU_*` | 每 CPU 一份，免锁累加 |
+| `BPF_MAP_TYPE_RINGBUF` | 内核 → 用户态高效事件流（**首选**） |
+| `BPF_MAP_TYPE_PERF_EVENT_ARRAY` | 老的 perf buffer，ringbuf 出来前用这个 |
+| `BPF_MAP_TYPE_LPM_TRIE` | 最长前缀匹配（IP 路由表用） |
+| `BPF_MAP_TYPE_SOCK*` | 存 socket，做 socket-level redirect |
+| `BPF_MAP_TYPE_CPUMAP` / `DEVMAP` | XDP 重定向到 CPU / 网卡 |
+
+### D.4 工具链怎么选
+
+按"易用性 → 性能 / 灵活性"递增：
+
+1. **bpftrace** —— "eBPF 的 awk"，单行命令就能 trace，**学习首选**；
+2. **BCC**（python 包装 + 内联 C）—— 老牌但已被认为是过渡方案；
+3. **libbpf + CO-RE** —— 现代标准。C 写 eBPF 程序，编一次到处跑（Compile Once, Run Everywhere）；
+4. **ebpf-go**（Cilium 的库）/ **aya**（Rust）/ **libbpf-rs** —— 各语言的 libbpf 绑定；
+5. **bpftool** —— 内核自带（在本仓库 `tools/bpf/bpftool/`），调试/dump map/inspect program 必备。
+
+### D.5 第一个 eBPF 程序（bpftrace 版）
+
+```bash
+sudo apt install bpftrace          # 或 dnf install bpftrace
+# 1. 谁在打开文件？
+sudo bpftrace -e 'tracepoint:syscalls:sys_enter_openat { printf("%s %s\n", comm, str(args->filename)); }'
+
+# 2. 哪些进程在 fork？
+sudo bpftrace -e 'tracepoint:sched:sched_process_fork { @[comm] = count(); }'
+
+# 3. TCP 重传次数 Top
+sudo bpftrace -e 'kprobe:tcp_retransmit_skb { @[comm] = count(); }'
+
+# 4. 每个进程的 read 字节数直方图
+sudo bpftrace -e 'tracepoint:syscalls:sys_exit_read /args->ret > 0/ { @[comm] = hist(args->ret); }'
+```
+
+这几条够你解决工作中 80% 的"性能/行为不明"问题。
+
+### D.6 第一个 libbpf + CO-RE 程序
+
+最小骨架（统计每个进程的 `execve` 次数）：
+
+`hello.bpf.c`：
+
+```c
+#include "vmlinux.h"                 // 用 bpftool 生成
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, u32);                // pid
+    __type(value, u64);              // count
+    __uint(max_entries, 10240);
+} exec_count SEC(".maps");
+
+SEC("tracepoint/syscalls/sys_enter_execve")
+int handle_execve(struct trace_event_raw_sys_enter *ctx)
+{
+    u32 pid = bpf_get_current_pid_tgid() >> 32;
+    u64 *v = bpf_map_lookup_elem(&exec_count, &pid);
+    u64 one = 1;
+    if (v) __sync_fetch_and_add(v, 1);
+    else   bpf_map_update_elem(&exec_count, &pid, &one, BPF_ANY);
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";
+```
+
+`hello.c`（用户态 loader 极简版，省去骨架代码 `.skel.h`）：
+
+```c
+#include <bpf/libbpf.h>
+#include "hello.skel.h"
+
+int main(void) {
+    struct hello_bpf *skel = hello_bpf__open_and_load();
+    hello_bpf__attach(skel);
+    printf("Press Ctrl-C to stop.\n");
+    pause();
+    hello_bpf__destroy(skel);
+    return 0;
+}
+```
+
+构建步骤：
+
+```bash
+# 1. 装依赖
+sudo apt install clang llvm libbpf-dev linux-tools-common
+
+# 2. 生成 vmlinux.h（描述当前内核类型布局）
+bpftool btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h
+
+# 3. 编 eBPF 程序为字节码 .o
+clang -g -O2 -target bpf -D__TARGET_ARCH_x86 -c hello.bpf.c -o hello.bpf.o
+
+# 4. 生成 skeleton 头
+bpftool gen skeleton hello.bpf.o > hello.skel.h
+
+# 5. 编用户态 loader
+clang hello.c -lbpf -o hello
+
+# 6. 跑
+sudo ./hello
+```
+
+### D.7 XDP / TC eBPF（网络方向）
+
+#### XDP（**最早**的钩子点，在网卡驱动里）
+```c
+SEC("xdp")
+int drop_udp(struct xdp_md *ctx) {
+    void *data     = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end) return XDP_PASS;
+    if (eth->h_proto != bpf_htons(ETH_P_IP)) return XDP_PASS;
+
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end) return XDP_PASS;
+    if (ip->protocol == IPPROTO_UDP) return XDP_DROP;
+    return XDP_PASS;
+}
+char _license[] SEC("license") = "GPL";
+```
+- 加载：`ip link set dev eth0 xdp obj drop_udp.o sec xdp`；
+- 返回值：`XDP_PASS / XDP_DROP / XDP_TX / XDP_REDIRECT`；
+- 性能：在 10G/100G 网卡上能跑到接近线速（>10Mpps），常用于 DDoS 防御与 L4 负载均衡（Katran、Cilium）。
+
+#### TC eBPF（在 qdisc 层）
+- 比 XDP 晚但比 socket 层早；
+- 适合做容器网络、QoS；
+- Cilium 的核心数据路径就是 tc-bpf。
+
+### D.8 eBPF 在哪些"大事"里被用到
+
+- **可观测性**：Pixie、Parca、Pyroscope、Datadog、Falco、tetragon；
+- **容器网络**：Cilium（替代 kube-proxy 的事实标准）；
+- **L4 负载均衡**：Facebook Katron、Cloudflare Unimog；
+- **安全**：tetragon、KRSI（基于 BPF 的 LSM）；
+- **调度**：本仓库 `kernel/sched/ext.c`（sched_ext）—— 让用户在用户态/eBPF 里写调度器；
+- **存储 / IO**：fs-verity、io_uring + bpf 试验性方向；
+- **Android**：tracing、网络计费、热修补。
+
+### D.9 eBPF 安全模型怎么保证不崩内核
+
+每一段 eBPF 程序加载时要过 **verifier**：
+
+1. 控制流图分析 → 不能有"未被验证"的边；
+2. 类型/范围跟踪 → 任何内存访问都必须证明"在合法区间"；
+3. 循环受限 → 老内核完全不允许循环，新内核支持 `bpf_loop` 和有界循环；
+4. 指令数上限 → 防止永远跑不完；
+5. helper 调用白名单 → 只能调内核暴露给 eBPF 用的 `bpf_*` 辅助函数。
+
+通过验证之后，JIT 把字节码编译成本地指令，附加到钩子上。
+
+### D.10 调试 eBPF 的常用招
+
+| 招 | 命令 |
+|----|------|
+| 看程序日志 | `cat /sys/kernel/debug/tracing/trace_pipe`（配合 `bpf_printk()`） |
+| 看加载的所有 prog | `sudo bpftool prog list` |
+| 看 prog 字节码 / JIT | `sudo bpftool prog dump xlated id <id>` / `dump jited id <id>` |
+| 看 map 内容 | `sudo bpftool map dump id <id>` |
+| 解释 verifier 报错 | 仔细读 verifier log（开 `BPF_LOG_LEVEL=2`），通常错在"指针没检查范围" |
+| BTF 缺失 | 装 `linux-image-*-dbgsym` 或自己编内核开 `CONFIG_DEBUG_INFO_BTF=y` |
+
+### D.11 实战路线（eBPF）
+
+1. **第 1 周**：bpftrace 写 10 个单行脚本，覆盖：syscall 计数、文件打开、TCP 重传、CPU 调度延迟；
+2. **第 2 周**：用 libbpf + CO-RE 写一个统计 `execve` 的小工具，用户态打印 top-10；
+3. **第 3 周**：写一个 XDP 程序做 IP 黑名单（HASH map 存黑名单 IP）；
+4. **第 4 周**：用 tc-bpf 在两个 veth 上做"按字节数限速"或"丢 1% 的包"；
+5. **第 5 周**：读一个真实项目的 eBPF 代码，推荐：
+   - `samples/bpf/`（本仓库内）
+   - `tools/bpf/bpftool/`（本仓库内）
+   - <https://github.com/iovisor/bcc/tree/master/libbpf-tools>
+   - <https://github.com/cilium/cilium>（重量级，挑一个小数据路径看）
+
+### D.12 推荐资料（eBPF）
+
+- 官网 / 文档：<https://ebpf.io/> 和 <https://docs.kernel.org/bpf/>
+- 《Learning eBPF》—— Liz Rice（**目前最好的入门书**，有中文版）
+- 《BPF Performance Tools》—— Brendan Gregg（性能分析圣经）
+- 《Linux Observability with BPF》—— David Calavera 等
+- 教程：<https://github.com/eunomia-bpf/bpf-developer-tutorial>（中英文，循序渐进）
+- libbpf-bootstrap：<https://github.com/libbpf/libbpf-bootstrap>（CO-RE 工程模板）
+- 本仓库：`samples/bpf/`、`tools/bpf/`、`Documentation/bpf/`、`net/core/filter.c`、`kernel/bpf/`
+
+### D.13 常见坑
+
+| 坑 | 排查 |
+|----|------|
+| `R1 unbounded memory access` | 访问前忘了检查 `data + n > data_end` |
+| `helper call is not allowed in probe` | 这个 helper 在你的程序类型下不可用，查 `bpf_helpers.h` |
+| BTF 缺失（CO-RE 失败） | 内核没开 `CONFIG_DEBUG_INFO_BTF`，换内核或装 dbgsym |
+| 老内核不支持 ringbuf | 退回 `PERF_EVENT_ARRAY` |
+| XDP 加不上去 | 驱动没实现 native XDP，回落 generic 模式或换网卡 |
+| `bpf_printk` 没输出 | 看 `/sys/kernel/debug/tracing/trace_pipe`，不是 dmesg |
+| 程序加载后 CPU 飙高 | 钩点选错（如 kprobe 挂到了热路径），换 tracepoint 或加采样 |
+
+---
+
 > 学 Linux 不是一场短跑，是一种生活方式。
 >
 > 把每天敲命令的时间叠起来，三年后你和今天的自己会是两个人。
